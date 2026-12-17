@@ -20,6 +20,7 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -43,6 +44,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -494,6 +496,9 @@ func TestRunWithOutOfRangeScores(t *testing.T) {
 	}{
 		// Unclamped: -0.5 * 1 = -0.5.
 		{name: "negative_score_clamped_to_zero", score: -0.5, weight: 1, wantTotal: 0},
+		{name: "nan_clamped_to_zero", score: math.NaN(), weight: 1, wantTotal: 0},
+		{name: "negative_infinity_clamped_to_zero", score: math.Inf(-1), weight: 1, wantTotal: 0},
+		{name: "positive_infinity_clamped_before_weighting", score: math.Inf(1), weight: 2, wantTotal: 2},
 		// Unclamped: 1.5 * 2 = 3. Clamping after weighting: 1.
 		{name: "score_above_one_clamped_before_weighting", score: 1.5, weight: 2, wantTotal: 2},
 	}
@@ -517,6 +522,29 @@ func TestRunWithOutOfRangeScores(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunWithNaNScores(t *testing.T) {
+	scorer := &fixedScoresScorer{
+		typedName: fwkplugin.TypedName{Type: "fixed", Name: "fixed"},
+		scores:    map[string]float64{"pod-a": math.NaN(), "pod-b": 0.9, "pod-c": math.NaN()},
+	}
+	profile := NewSchedulerProfile().
+		WithScorers(NewWeightedScorer(scorer, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(1))
+
+	result, err := profile.Run(t.Context(), &fwksched.InferenceRequest{}, newTestEndpoints("pod-a", "pod-b", "pod-c"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if assert.Len(t, result.TargetEndpoints, 1) {
+		assert.Equal(t, "pod-b", result.TargetEndpoints[0].GetMetadata().ID.Name)
+	}
+	gotScores := make(map[string]float64, len(result.ScoredCandidates))
+	for _, candidate := range result.ScoredCandidates {
+		gotScores[candidate.GetMetadata().ID.Name] = candidate.Score
+	}
+	assert.Equal(t, map[string]float64{"pod-a": 0, "pod-b": 0.9, "pod-c": 0}, gotScores)
 }
 
 // TestFilterExecutionOrder verifies that filters execute in the order they are
